@@ -26,19 +26,22 @@ router = APIRouter(dependencies=[Depends(require_api_key)])
 async def stt(
     file: UploadFile = File(...),
     language: str = Form("English"),
+    expected_field: str = Form(""),
 ):
     """Transcribe an uploaded audio clip to text."""
     audio = await file.read()
     if not audio:
         raise HTTPException(status_code=400, detail="Empty audio upload")
     try:
-        text = speech.transcribe(
-            audio, filename=file.filename or "audio.webm", language=language
+        return speech.transcribe_detailed(
+            audio,
+            filename=file.filename or "audio.webm",
+            language=language,
+            expected_field=expected_field or None,
         )
     except Exception as e:
         logger.error(f"STT failed: {e}")
         raise HTTPException(status_code=500, detail=f"STT failed: {e}")
-    return {"text": text}
 
 
 @router.post("/voice/tts")

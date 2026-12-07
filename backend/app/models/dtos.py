@@ -51,3 +51,4 @@ class ConverseResponse(BaseModel):
     phase: str
     done: bool = False
     schemes: list = []
+    next_field: str | None = None

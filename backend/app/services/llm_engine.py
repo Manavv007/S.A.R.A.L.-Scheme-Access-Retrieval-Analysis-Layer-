@@ -68,7 +68,7 @@ or {{"intent":"both"}}
 _FUSED_TEMPLATE = """\
 System: You are an expert Government Scheme Advisor for India.
 Keep the answer concise, warm, and helpful.
-{language_instruction}
+{language_instruction}{format_instruction}
 
 You always have TWO sources. Use BOTH to answer:
 
@@ -105,6 +105,19 @@ Rules for combining them:
 User: {query}
 
 Answer:"""
+
+
+_SPOKEN_FORMAT_INSTRUCTION = (
+    "\nCRITICAL OUTPUT FORMAT (SPOKEN VOICE REPLY):\n"
+    "- Your reply will be read aloud by a text-to-speech engine.\n"
+    "- Keep it concise: 3 to 5 short, clear spoken sentences.\n"
+    "- Output plain spoken sentences ONLY. Do NOT use markdown, tables, pipes (|), "
+    "asterisks (*), hashes (#), bullet points, numbered lists, HTML tags, URLs, or emojis.\n"
+    "- Write symbols in words (for example 'less than 1 lakh rupees' instead of '< ₹1 lakh', "
+    "'up to 30 years' instead of '≤ 30', 'and' instead of '&').\n"
+    "- If multiple schemes match, briefly name the top 2 or 3 eligible schemes and "
+    "offer to share eligibility details or documents if asked."
+)
 
 
 def _format_income(val) -> str:
@@ -170,7 +183,7 @@ class LLMEngine:
     def __init__(self) -> None:
         self.llm = ChatGroq(
             temperature=0.0,
-            model_name="llama-3.3-70b-versatile",
+            model_name="openai/gpt-oss-120b",
             api_key=settings.GROQ_API_KEY,
         )
         self.parser = StrOutputParser()
@@ -178,6 +191,7 @@ class LLMEngine:
             input_variables=[
                 "query",
                 "language_instruction",
+                "format_instruction",
                 "citizen_profile",
                 "context",
                 "scope_hint",
@@ -273,6 +287,7 @@ class LLMEngine:
         history: list | None = None,
         profile: dict | None = None,
         intent: Intent | None = None,
+        spoken: bool = False,
     ) -> str:
         """Answer via the fused profile+context template.
 
@@ -284,11 +299,13 @@ class LLMEngine:
         full_query = self._history_query(query, history)
         citizen = format_citizen_profile(profile)
         lang = self._lang_instruction(language)
+        fmt = _SPOKEN_FORMAT_INSTRUCTION if spoken else ""
         hint = self._scope_hint(query, profile)
         clean_context = (context or "").strip()[:2500] or "(no scheme documents retrieved)"
         return self.fused_chain.invoke({
             "query": full_query,
             "language_instruction": lang,
+            "format_instruction": fmt,
             "citizen_profile": citizen,
             "context": clean_context,
             "scope_hint": hint,
@@ -302,6 +319,7 @@ class LLMEngine:
         history: list | None = None,
         profile: dict | None = None,
         intent: Intent | None = None,
+        spoken: bool = False,
     ) -> Iterator[str]:
         """Stream the fused answer token-by-token.
 
@@ -311,11 +329,13 @@ class LLMEngine:
         full_query = self._history_query(query, history)
         citizen = format_citizen_profile(profile)
         lang = self._lang_instruction(language)
+        fmt = _SPOKEN_FORMAT_INSTRUCTION if spoken else ""
         hint = self._scope_hint(query, profile)
         clean_context = (context or "").strip()[:2500] or "(no scheme documents retrieved)"
         prompt_value = self.fused_prompt.format(
             query=full_query,
             language_instruction=lang,
+            format_instruction=fmt,
             citizen_profile=citizen,
             context=clean_context,
             scope_hint=hint,

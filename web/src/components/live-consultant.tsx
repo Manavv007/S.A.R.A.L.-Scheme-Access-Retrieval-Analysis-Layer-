@@ -21,8 +21,22 @@ interface ConverseResponse {
   phase: string;
   done?: boolean;
   schemes?: { scheme_name: string; eligibility_status: string }[];
+  next_field?: string | null;
   error?: string;
 }
+
+const AUDIO_CONSTRAINTS: MediaTrackConstraints = {
+  echoCancellation: true,
+  noiseSuppression: true,
+  autoGainControl: true,
+  channelCount: 1,
+};
+
+const MIN_RECORDING_MS = 350;
+const MAX_RECORDING_MS = 25_000;
+const SILENCE_AUTOSTOP_MS = 1500;
+const SPEECH_RMS_THRESHOLD = 0.012;
+const SILENT_PEAK_THRESHOLD = 0.003;
 
 const PHASE_LABEL: Record<string, string> = {
   greet: "Starting…",
@@ -96,15 +110,24 @@ export function LiveConsultant({
   const [mounted, setMounted] = useState(false);
   const [micReady, setMicReady] = useState<MicReady>("unknown");
   const [micBusy, setMicBusy] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<BlobPart[]>([]);
   const streamRef = useRef<MediaStream | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const rafRef = useRef<number | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const turnsRef = useRef<Turn[]>([]);
   const phaseRef = useRef(phase);
   const profileRef = useRef(profile);
+  const nextFieldRef = useRef<string | null>("age");
+  const recordStartRef = useRef(0);
+  const lastSpeechAtRef = useRef(0);
+  const hadSpeechRef = useRef(false);
+  const peakRmsRef = useRef(0);
+  const discardRecordingRef = useRef(false);
   const recorderMimeRef = useRef(pickRecorderMime());
 
   // Keep refs in sync so async callbacks read the latest state.
@@ -174,6 +197,7 @@ export function LiveConsultant({
 
         setProfile(data.profile || {});
         setPhase(data.phase || "collect");
+        nextFieldRef.current = data.next_field ?? (data.phase === "qa" ? "qa" : null);
         if (data.schemes?.length) setSchemes(data.schemes);
         setTurns((prev) => [...prev, { role: "assistant", content: data.reply }]);
         await speak(data.reply);
@@ -193,12 +217,21 @@ export function LiveConsultant({
         const form = new FormData();
         form.append("file", blob, `answer.${ext}`);
         form.append("language", language);
+        if (nextFieldRef.current) {
+          form.append("expected_field", nextFieldRef.current);
+        }
         const res = await fetch("/api/voice/stt", { method: "POST", body: form });
         const data = await res.json();
         const text = (data.text || "").trim();
         if (!text) {
           setStatus("idle");
-          setError("I couldn't hear that clearly. Please try again.");
+          setError("I couldn't hear that clearly. Please speak closer to the mic or type below.");
+          return;
+        }
+        if (data.low_confidence) {
+          setStatus("idle");
+          setTextInput(text);
+          setError(`Heard "${text}" (low confidence). Edit & press Send, or tap the mic to retry.`);
           return;
         }
         setTurns((prev) => [...prev, { role: "user", content: text }]);
@@ -211,10 +244,23 @@ export function LiveConsultant({
     [language, converse],
   );
 
+  const stopAudioMonitor = useCallback(() => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      void audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    setMicLevel(0);
+  }, []);
+
   const stopTracks = useCallback(() => {
+    stopAudioMonitor();
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
-  }, []);
+  }, [stopAudioMonitor]);
 
   /** Explicit user-gesture mic request (shows the browser permission dialog). */
   const requestMicPermission = useCallback(async (): Promise<boolean> => {
@@ -236,7 +282,7 @@ export function LiveConsultant({
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: AUDIO_CONSTRAINTS });
       // Permission granted — release immediately; startListening opens a fresh stream.
       stream.getTracks().forEach((t) => t.stop());
       setMicReady("granted");
@@ -251,6 +297,66 @@ export function LiveConsultant({
       return false;
     }
   }, []);
+
+  const stopListening = useCallback(() => {
+    if (recorderRef.current && recorderRef.current.state !== "inactive") {
+      recorderRef.current.stop();
+    }
+  }, []);
+
+  const startAudioMonitor = useCallback(
+    (stream: MediaStream) => {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+
+      const ctx = new AudioCtx();
+      audioCtxRef.current = ctx;
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      source.connect(analyser);
+
+      const data = new Float32Array(analyser.fftSize);
+      const tick = () => {
+        if (!recorderRef.current || recorderRef.current.state !== "recording") return;
+        analyser.getFloatTimeDomainData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i++) {
+          sum += data[i] * data[i];
+        }
+        const rms = Math.sqrt(sum / data.length);
+        const now = Date.now();
+        const elapsed = now - recordStartRef.current;
+
+        peakRmsRef.current = Math.max(peakRmsRef.current, rms);
+        setMicLevel(Math.min(1, rms * 8));
+
+        if (rms >= SPEECH_RMS_THRESHOLD) {
+          hadSpeechRef.current = true;
+          lastSpeechAtRef.current = now;
+        } else if (
+          hadSpeechRef.current &&
+          elapsed > 900 &&
+          now - lastSpeechAtRef.current >= SILENCE_AUTOSTOP_MS
+        ) {
+          stopListening();
+          return;
+        }
+
+        if (elapsed >= MAX_RECORDING_MS) {
+          stopListening();
+          return;
+        }
+
+        rafRef.current = requestAnimationFrame(tick);
+      };
+
+      rafRef.current = requestAnimationFrame(tick);
+    },
+    [stopListening],
+  );
 
   const startListening = useCallback(async () => {
     setError(null);
@@ -271,52 +377,72 @@ export function LiveConsultant({
         return;
       }
 
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: AUDIO_CONSTRAINTS });
       streamRef.current = stream;
       chunksRef.current = [];
+      discardRecordingRef.current = false;
+      recordStartRef.current = Date.now();
+      lastSpeechAtRef.current = Date.now();
+      hadSpeechRef.current = false;
+      peakRmsRef.current = 0;
 
       const { mimeType, ext } = pickRecorderMime();
       recorderMimeRef.current = { mimeType, ext };
       const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
+        ? new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 64_000 })
         : new MediaRecorder(stream);
 
       recorder.ondataavailable = (e) => {
         if (e.data.size > 0) chunksRef.current.push(e.data);
       };
       recorder.onstop = () => {
+        const elapsed = Date.now() - recordStartRef.current;
+        const peak = peakRmsRef.current;
+        const discarded = discardRecordingRef.current;
         const blobType = mimeType || recorder.mimeType || "audio/webm";
         const blob = new Blob(chunksRef.current, { type: blobType });
         stopTracks();
+
+        if (discarded) {
+          setStatus("idle");
+          return;
+        }
+        if (elapsed < MIN_RECORDING_MS) {
+          setStatus("idle");
+          setError("Recording was too short. Hold or wait a moment while speaking.");
+          return;
+        }
+        if (peak < SILENT_PEAK_THRESHOLD && blob.size < 4000) {
+          setStatus("idle");
+          setError("No speech detected. Check that your microphone isn't muted.");
+          return;
+        }
         if (blob.size > 0) void sendAudio(blob, ext || "webm");
         else setStatus("idle");
       };
       recorderRef.current = recorder;
-      recorder.start();
+      recorder.start(250);
+      startAudioMonitor(stream);
       setMicReady("granted");
       setStatus("listening");
     } catch (err) {
+      stopTracks();
       const mapped = micErrorMessage(err);
       setMicReady(mapped.ready);
       setError(mapped.message);
       setStatus("idle");
     }
-  }, [micReady, requestMicPermission, sendAudio, stopTracks]);
-
-  const stopListening = useCallback(() => {
-    if (recorderRef.current && recorderRef.current.state !== "inactive") {
-      recorderRef.current.stop();
-    }
-  }, []);
+  }, [micReady, requestMicPermission, sendAudio, startAudioMonitor, stopTracks]);
 
   const onOrbClick = useCallback(() => {
     if (status === "idle") void startListening();
     else if (status === "listening") stopListening();
     else if (status === "speaking") {
       audioRef.current?.pause();
-      setStatus("idle");
+      if (micReady === "granted") void startListening();
+      else setStatus("idle");
     }
-  }, [status, startListening, stopListening]);
+  }, [status, micReady, startListening, stopListening]);
 
   const submitText = useCallback(() => {
     const msg = textInput.trim();
@@ -352,6 +478,7 @@ export function LiveConsultant({
       const data: ConverseResponse = await res.json();
       setProfile(data.profile || seeded);
       setPhase(data.phase || "collect");
+      nextFieldRef.current = data.next_field ?? (data.phase === "qa" ? "qa" : "age");
       if (data.schemes?.length) setSchemes(data.schemes);
       setTurns([{ role: "assistant", content: data.reply }]);
       await speak(data.reply);
@@ -363,6 +490,7 @@ export function LiveConsultant({
 
   const closeLive = useCallback(() => {
     audioRef.current?.pause();
+    discardRecordingRef.current = true;
     if (recorderRef.current && recorderRef.current.state !== "inactive") {
       recorderRef.current.stop();
     }
@@ -492,29 +620,41 @@ export function LiveConsultant({
 
                   {/* Orb */}
                   <div className="mt-4 flex shrink-0 flex-col items-center gap-2">
-                    <motion.button
-                      type="button"
-                      onClick={onOrbClick}
-                      disabled={status === "thinking"}
-                      whileTap={{ scale: 0.94 }}
-                      aria-label={orbLabel}
-                      className={cn(
-                        "grid h-20 w-20 place-items-center rounded-full text-on-primary shadow-ambient-lg transition-colors disabled:opacity-70",
-                        status === "listening"
-                          ? "animate-pulse-glow bg-secondary-container"
-                          : status === "speaking"
-                            ? "bg-secondary"
-                            : "bg-primary-container",
+                    <div className="relative grid place-items-center">
+                      {status === "listening" && (
+                        <span
+                          aria-hidden="true"
+                          style={{
+                            transform: `scale(${1 + micLevel * 0.45})`,
+                            opacity: 0.25 + micLevel * 0.5,
+                          }}
+                          className="pointer-events-none absolute inset-0 rounded-full bg-secondary-container transition-transform duration-75"
+                        />
                       )}
-                    >
-                      {status === "thinking" ? (
-                        <Loader2 className="h-7 w-7 animate-spin" />
-                      ) : status === "speaking" ? (
-                        <Volume2 className="h-7 w-7" />
-                      ) : (
-                        <Mic className="h-7 w-7" />
-                      )}
-                    </motion.button>
+                      <motion.button
+                        type="button"
+                        onClick={onOrbClick}
+                        disabled={status === "thinking"}
+                        whileTap={{ scale: 0.94 }}
+                        aria-label={orbLabel}
+                        className={cn(
+                          "relative z-10 grid h-20 w-20 place-items-center rounded-full text-on-primary shadow-ambient-lg transition-colors disabled:opacity-70",
+                          status === "listening"
+                            ? "animate-pulse-glow bg-secondary-container"
+                            : status === "speaking"
+                              ? "bg-secondary"
+                              : "bg-primary-container",
+                        )}
+                      >
+                        {status === "thinking" ? (
+                          <Loader2 className="h-7 w-7 animate-spin" />
+                        ) : status === "speaking" ? (
+                          <Volume2 className="h-7 w-7" />
+                        ) : (
+                          <Mic className="h-7 w-7" />
+                        )}
+                      </motion.button>
+                    </div>
                     <span className="text-xs text-on-surface-variant">{orbLabel}</span>
                   </div>
 

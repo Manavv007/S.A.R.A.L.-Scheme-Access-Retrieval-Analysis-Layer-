@@ -73,7 +73,8 @@ Do TWO things:
    ALLOWED values (pick the closest match; use null if not stated or unclear).
 2. Write your next reply in {language}: warmly acknowledge what they said and
    ask for the NEXT missing detail (only one question). If every detail is
-   already known, briefly say you will now look up their schemes.
+   already known, briefly say you will now look up their schemes. Use plain
+   spoken text only with no markdown, symbols, or emojis.
 
 Respond with ONLY a JSON object, nothing else:
 {{"profile_updates": {{"age": <int|null>, "occupation": <str|null>, "state": <str|null>, "income": <int|null>, "caste": <str|null>}}, "reply": "<your reply in {language}>", "all_collected": <true|false>}}"""
@@ -95,8 +96,9 @@ _SUMMARY_PROMPT = """\
 You are a warm, respectful Government Scheme Officer speaking to a citizen.
 Speak ONLY in {language}. Based on the analysis below, tell the citizen which
 schemes they are ELIGIBLE for and give a one-line reason for each. If there are
-NEAR-MISS schemes, briefly mention them and the single blocker. Keep it natural
-and spoken (this will be read aloud), concise, and end by inviting them to ask
+NEAR-MISS schemes, briefly mention them and the single blocker. Keep it natural,
+concise, and spoken (this will be read aloud), with plain sentences only and NO
+markdown, bullet points, symbols, or emojis, and end by inviting them to ask
 follow-up questions about any scheme.
 
 Analysis (JSON): {schemes}
@@ -138,13 +140,16 @@ class ConversationEngine:
                 return {
                     "reply": reply, "profile": profile,
                     "phase": "qa", "done": False, "schemes": [],
+                    "next_field": "qa",
                 }
             # Partial seed → ask only the next missing field.
             # Empty profile → classic collect-from-age flow.
-            reply = self._opening(language, missing or "age")
+            first_field = missing or "age"
+            reply = self._opening(language, first_field)
             return {
                 "reply": reply, "profile": profile,
                 "phase": "collect", "done": False, "schemes": [],
+                "next_field": first_field,
             }
 
         # ── Q&A phase: free-form follow-ups about schemes ──
@@ -153,6 +158,7 @@ class ConversationEngine:
             return {
                 "reply": reply, "profile": profile,
                 "phase": "qa", "done": False, "schemes": [],
+                "next_field": "qa",
             }
 
         # ── Collect phase: extract slots + ask the next one ──
@@ -161,10 +167,12 @@ class ConversationEngine:
             if key in FIELDS and val not in (None, ""):
                 profile[key] = val
 
-        if self._next_missing(profile):
+        next_missing = self._next_missing(profile)
+        if next_missing:
             return {
                 "reply": reply, "profile": profile,
                 "phase": "collect", "done": False, "schemes": [],
+                "next_field": next_missing,
             }
 
         # ── All details collected → run eligibility + speak results ──
@@ -173,6 +181,7 @@ class ConversationEngine:
         return {
             "reply": summary, "profile": profile,
             "phase": "qa", "done": False, "schemes": schemes,
+            "next_field": "qa",
         }
 
     # ── Slot tracking ────────────────────────────────────
@@ -269,6 +278,7 @@ class ConversationEngine:
             history=history,
             profile=profile,
             intent=intent,
+            spoken=True,
         )
 
     # ── Eligibility hand-off ─────────────────────────────
